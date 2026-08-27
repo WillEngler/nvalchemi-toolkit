@@ -13,12 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-PyTorch bindings for velocity Verlet NVE integrator kernels.
+Backend-neutral velocity Verlet NVE integrator ops.
 
-Wraps the Warp kernels from
-:mod:`nvalchemiops.dynamics.integrators.velocity_verlet` as
-``torch.library.custom_op`` operations, enabling correct behaviour
-under ``torch.compile`` and PyTorch's autograd infrastructure.
+Defines ``nvalchemi::vv_position_update`` and
+``nvalchemi::vv_velocity_finalize`` as ``torch.library.custom_op``
+operations.  The op definitions carry no backend code: concrete kernels
+are attached per device key via ``torch.library.register_kernel``.  The
+built-in Warp backend (wrapping
+:mod:`nvalchemiops.dynamics.integrators.velocity_verlet`) is registered
+for ``cpu``/``cuda`` when Warp is usable on this torch build; external
+packages may register kernels for other device keys (or override these)
+using the same mechanism.  See
+:data:`nvalchemi.dynamics._ops._bridge.OPS_BACKEND_ENV_VAR` for forced
+routing.
 
 Functions
 ---------
@@ -34,17 +41,22 @@ from __future__ import annotations
 
 import torch
 import torch.library
-import warp as wp
-from nvalchemiops.dynamics.integrators import (
-    velocity_verlet_position_update as _vv_pos_update,
-)
-from nvalchemiops.dynamics.integrators import (
-    velocity_verlet_velocity_finalize as _vv_vel_finalize,
-)
 
-from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
+from nvalchemi.dynamics._ops._bridge import OPS_BACKEND_ENV_VAR, use_warp_backend
 
 __all__ = ["vv_position_update", "vv_velocity_finalize"]
+
+
+def _no_backend_error(op_name: str, device: torch.device) -> NotImplementedError:
+    """Build the error raised when no kernel is registered for *device*."""
+    return NotImplementedError(
+        f"No kernel registered for nvalchemi::{op_name} on device "
+        f"'{device.type}'. The built-in Warp backend covers cpu/cuda on "
+        "non-ROCm torch builds; other devices need an external backend "
+        "package that calls torch.library.register_kernel("
+        f'"nvalchemi::{op_name}", ...). Routing can be forced with the '
+        f"{OPS_BACKEND_ENV_VAR} environment variable."
+    )
 
 
 @torch.library.custom_op(
@@ -62,7 +74,13 @@ def vv_position_update(
 
     Computes :math:`r(t+dt) = r(t) + v(t)\,dt + 0.5\,(F/m)\,dt^{2}` and the
     half-step velocity :math:`v(t+dt/2) = v(t) + 0.5\,(F/m)\,dt`.
-    Modifies *positions* and *velocities* in-place.
+    Modifies *positions* and *velocities* in-place.  Atoms with
+    non-positive mass are propagated with zero acceleration.
+
+    This signature is the backend contract: flat batched tensors, a
+    per-system ``[M]`` timestep gathered through int32 *batch_idx*,
+    in-place mutation, and no return value.  Backends attach via
+    ``torch.library.register_kernel``.
 
     Parameters
     ----------
@@ -79,17 +97,7 @@ def vv_position_update(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
-    dtype = positions.dtype
-    vec_t = _vec_type(dtype)
-    scl_t = _scalar_type(dtype)
-    _vv_pos_update(
-        wp.from_torch(positions, dtype=vec_t),
-        wp.from_torch(velocities, dtype=vec_t),
-        wp.from_torch(forces, dtype=vec_t),
-        wp.from_torch(masses, dtype=scl_t),
-        wp.from_torch(dt, dtype=scl_t),
-        batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
-    )
+    raise _no_backend_error("vv_position_update", positions.device)
 
 
 @vv_position_update.register_fake
@@ -111,7 +119,10 @@ def vv_velocity_finalize(
 
     Computes :math:`v(t+dt) = v(t+dt/2) + 0.5\,(F_\mathrm{new}/m)\,dt` using the
     forces evaluated at the updated positions.
-    Modifies *velocities* in-place.
+    Modifies *velocities* in-place.  Atoms with non-positive mass are
+    propagated with zero acceleration.
+
+    This signature is the backend contract; see :func:`vv_position_update`.
 
     Parameters
     ----------
@@ -126,18 +137,63 @@ def vv_velocity_finalize(
     batch_idx : torch.Tensor
         Per-atom system index ``[N]``, int32, non-decreasing.
     """
-    dtype = velocities.dtype
-    vec_t = _vec_type(dtype)
-    scl_t = _scalar_type(dtype)
-    _vv_vel_finalize(
-        wp.from_torch(velocities, dtype=vec_t),
-        wp.from_torch(forces_new, dtype=vec_t),
-        wp.from_torch(masses, dtype=scl_t),
-        wp.from_torch(dt, dtype=scl_t),
-        batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
-    )
+    raise _no_backend_error("vv_velocity_finalize", velocities.device)
 
 
 @vv_velocity_finalize.register_fake
 def _vv_velocity_finalize_fake(velocities, forces_new, masses, dt, batch_idx) -> None:
     pass
+
+
+if use_warp_backend():
+    import warp as wp
+    from nvalchemiops.dynamics.integrators import (
+        velocity_verlet_position_update as _vv_pos_update,
+    )
+    from nvalchemiops.dynamics.integrators import (
+        velocity_verlet_velocity_finalize as _vv_vel_finalize,
+    )
+
+    from nvalchemi.dynamics._ops._bridge import _scalar_type, _vec_type
+
+    @torch.library.register_kernel("nvalchemi::vv_position_update", ("cpu", "cuda"))
+    def _vv_position_update_warp(
+        positions: torch.Tensor,
+        velocities: torch.Tensor,
+        forces: torch.Tensor,
+        masses: torch.Tensor,
+        dt: torch.Tensor,
+        batch_idx: torch.Tensor,
+    ) -> None:
+        """Warp kernel launch for ``nvalchemi::vv_position_update``."""
+        dtype = positions.dtype
+        vec_t = _vec_type(dtype)
+        scl_t = _scalar_type(dtype)
+        _vv_pos_update(
+            wp.from_torch(positions, dtype=vec_t),
+            wp.from_torch(velocities, dtype=vec_t),
+            wp.from_torch(forces, dtype=vec_t),
+            wp.from_torch(masses, dtype=scl_t),
+            wp.from_torch(dt, dtype=scl_t),
+            batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
+        )
+
+    @torch.library.register_kernel("nvalchemi::vv_velocity_finalize", ("cpu", "cuda"))
+    def _vv_velocity_finalize_warp(
+        velocities: torch.Tensor,
+        forces_new: torch.Tensor,
+        masses: torch.Tensor,
+        dt: torch.Tensor,
+        batch_idx: torch.Tensor,
+    ) -> None:
+        """Warp kernel launch for ``nvalchemi::vv_velocity_finalize``."""
+        dtype = velocities.dtype
+        vec_t = _vec_type(dtype)
+        scl_t = _scalar_type(dtype)
+        _vv_vel_finalize(
+            wp.from_torch(velocities, dtype=vec_t),
+            wp.from_torch(forces_new, dtype=vec_t),
+            wp.from_torch(masses, dtype=scl_t),
+            wp.from_torch(dt, dtype=scl_t),
+            batch_idx=wp.from_torch(batch_idx, dtype=wp.int32),
+        )

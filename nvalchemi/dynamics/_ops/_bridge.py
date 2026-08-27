@@ -16,17 +16,76 @@
 Shared utilities for the PyTorch-Warp bridge layer.
 
 Provides helpers for constructing system-only state batches, broadcasting
-scalar parameters to per-system tensors, and resolving Warp dtype variants
-from torch dtypes.
+scalar parameters to per-system tensors, resolving Warp dtype variants
+from torch dtypes, and deciding whether the built-in Warp kernel backend
+should be registered for the ``nvalchemi::*`` custom ops.
 """
 
 from __future__ import annotations
+
+import os
 
 import torch
 import warp as wp
 
 from nvalchemi.data import Batch
 from nvalchemi.data.level_storage import MultiLevelStorage, UniformLevelStorage
+
+OPS_BACKEND_ENV_VAR = "NVALCHEMI_OPS_BACKEND"
+"""Environment variable forcing op-backend routing.
+
+Unset (default): register the built-in Warp kernels when Warp is usable.
+``"warp"``: require the Warp backend; raise if it is unusable.
+Any other value (e.g. ``"torch"``): skip built-in Warp registration so an
+external backend package owns kernel registration for the affected devices.
+"""
+
+
+def _warp_usable() -> bool:
+    """Return whether the built-in Warp kernel backend can run here.
+
+    Probes the torch *build*, not the device string: Warp has no ROCm
+    support, and torch-on-ROCm masquerades as ``"cuda"``, so
+    ``torch.version.hip`` is the reliable signal.
+    """
+    if torch.version.hip is not None:
+        return False
+    try:
+        import warp  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+WARP_USABLE = _warp_usable()
+
+
+def use_warp_backend() -> bool:
+    """Decide at registration time whether to register Warp kernels.
+
+    Returns
+    -------
+    bool
+        ``True`` when the built-in Warp kernels should be registered via
+        :func:`torch.library.register_kernel` for ``cpu``/``cuda``.
+
+    Raises
+    ------
+    RuntimeError
+        If :data:`OPS_BACKEND_ENV_VAR` is set to ``"warp"`` but Warp is
+        unusable on this build (e.g. torch-on-ROCm).
+    """
+    forced = os.environ.get(OPS_BACKEND_ENV_VAR, "").strip().lower()
+    if forced == "warp":
+        if not WARP_USABLE:
+            raise RuntimeError(
+                f"{OPS_BACKEND_ENV_VAR}=warp but the Warp backend is unusable "
+                "on this torch build (Warp missing, or torch built for ROCm)."
+            )
+        return True
+    if forced:
+        return False
+    return WARP_USABLE
 
 
 def _make_state_batch(
