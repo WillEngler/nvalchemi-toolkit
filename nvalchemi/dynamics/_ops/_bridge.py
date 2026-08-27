@@ -23,10 +23,15 @@ should be registered for the ``nvalchemi::*`` custom ops.
 
 from __future__ import annotations
 
+import functools
 import os
+from typing import TYPE_CHECKING
 
 import torch
 import warp as wp
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
 from nvalchemi.data import Batch
 from nvalchemi.data.level_storage import MultiLevelStorage, UniformLevelStorage
@@ -86,6 +91,65 @@ def use_warp_backend() -> bool:
     if forced:
         return False
     return WARP_USABLE
+
+
+def warp_op(
+    name: str,
+    mutates_args: Iterable[str],
+    device_types: str | Iterable[str] = ("cpu", "cuda"),
+) -> Callable:
+    """Declare a backend-neutral custom op whose built-in backend is Warp.
+
+    Drop-in replacement for ``torch.library.custom_op`` for the in-place
+    ``-> None`` dynamics ops.  The decorated function's signature and
+    docstring define the op contract; its body is the Warp kernel launch.
+    The decorator
+
+    * defines the op with a backend-neutral default body that raises
+      :class:`NotImplementedError` naming the op, the device, and the
+      ``torch.library.register_kernel`` mechanism,
+    * registers a no-op fake (these ops mutate in-place and return
+      ``None``), and
+    * registers the decorated body as the *device_types* kernel — but only
+      when :func:`use_warp_backend` says the Warp backend should own those
+      devices.  External backend packages register kernels for other (or
+      the same, last-wins) device keys via the identical mechanism.
+
+    Parameters
+    ----------
+    name : str
+        Qualified op name, e.g. ``"nvalchemi::vv_position_update"``.
+    mutates_args : Iterable[str]
+        Names of in-place-mutated arguments (as in ``custom_op``).
+    device_types : str or iterable of str, optional
+        Dispatcher device keys the built-in Warp backend claims.
+
+    Returns
+    -------
+    Callable
+        Decorator producing the ``CustomOpDef``; call sites are unchanged.
+    """
+
+    def decorator(warp_impl: Callable) -> Callable:
+        @functools.wraps(warp_impl)
+        def _no_backend(*args: object, **kwargs: object) -> None:
+            device = next(a.device for a in args if isinstance(a, torch.Tensor))
+            raise NotImplementedError(
+                f"No kernel registered for {name} on device "
+                f"'{device.type}'. The built-in Warp backend covers "
+                "cpu/cuda on non-ROCm torch builds; other devices need a "
+                "backend package that calls torch.library.register_kernel("
+                f'"{name}", ...). Routing can be forced with the '
+                f"{OPS_BACKEND_ENV_VAR} environment variable."
+            )
+
+        op = torch.library.custom_op(name, mutates_args=mutates_args)(_no_backend)
+        op.register_fake(lambda *args, **kwargs: None)
+        if use_warp_backend():
+            torch.library.register_kernel(name, device_types)(warp_impl)
+        return op
+
+    return decorator
 
 
 def _make_state_batch(
